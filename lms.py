@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """
-lms-iiitk - read-only CLI for the IIIT Kottayam UG LMS (Moodle 4.x).
+lms-iiitk - CLI connector for the IIIT Kottayam UG LMS (Moodle 4.x).
 
-Purpose-built to be wrapped as a custom connector / skill by an AI agent
-(e.g. Meta Muse). Python 3.9+, standard library only. No writes to Moodle.
+Purpose-built to be wrapped as a custom connector / skill / MCP server by an AI
+agent (e.g. Meta Muse). Python 3.9+, standard library only.
+
+Read-only by default. The only write command is `submit`, which is a dry-run
+unless `--confirm` is passed and also refuses already-submitted work unless
+`--resubmit` is given. There are no delete, edit-profile, post or message-send
+commands.
 
 Auth : LMS_USERNAME + LMS_PASSWORD env vars (Moodle web login, CSRF token).
         A session cookie cache is kept at ~/.lms-iiitk/session.json so repeated
@@ -13,7 +18,7 @@ Auth : LMS_USERNAME + LMS_PASSWORD env vars (Moodle web login, CSRF token).
 Output: JSON on stdout: {"ok": true, ...data}. Errors: {"ok": false, "error":
         "<code>", "message": "..."} with exit status 1.
 
-Docs : see README.md and CONNECTOR.md in this repository.
+Docs : see README.md and CONNECTOR.md in this repository. MCP: mcp_server.py.
 """
 from __future__ import annotations
 
@@ -33,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 DEFAULT_BASE = "https://lmsug24.iiitkottayam.ac.in"
 IST = timezone(timedelta(hours=5, minutes=30))
 UA = "lms-iiitk-cli/" + VERSION + " (read-only Moodle deadline helper)"
@@ -579,6 +584,233 @@ def parse_login_error(html_text: str) -> str | None:
     if half and len(words) % 2 == 0 and words[:half] == words[half:]:
         msg = " ".join(words[:half])
     return msg or None
+
+
+def _strip_html(fragment: str | None) -> str:
+    """Turn a small HTML fragment (e.g. chat message) into plain text."""
+    if not fragment:
+        return ""
+    return parse_html(fragment).readable_text().replace("\n", " ").strip()
+
+
+def parse_folder_page(html_text: str, base: str = DEFAULT_BASE) -> dict:
+    """Folder activity page -> list of files (filename + pluginfile URL)."""
+    doc = parse_html(html_text)
+    main = doc.find(id="region-main") or doc
+    info = doc.find(attrs_equal={"data-region": "activity-information"})
+    name = info.attrs.get("data-activityname") if info is not None else None
+    if not name:
+        h1 = doc.find("h1")
+        name = h1.text() if h1 is not None else ""
+    files = []
+    seen = set()
+    for a in main.find_all("a", pred=lambda n: "pluginfile.php" in (n.attrs.get("href") or "")):
+        url = a.attrs.get("href")
+        if url in seen:
+            continue
+        seen.add(url)
+        files.append({"filename": a.text() or a.attrs.get("title") or "file", "url": url})
+    zip_url = None
+    for a in main.find_all("a"):
+        h = a.attrs.get("href") or ""
+        if "download_folder.php" in h or "/mod/folder/download" in h:
+            zip_url = h
+            break
+    intro = doc.find(id="intro")
+    return {"name": name, "files": files, "download_all_url": zip_url,
+            "description_text": intro.readable_text()[:2000] if intro is not None else ""}
+
+
+def parse_quiz_page(html_text: str, cmid: str, base: str = DEFAULT_BASE) -> dict:
+    """Quiz landing page -> dates, attempts info, intro, attempt/review links."""
+    doc = parse_html(html_text)
+    info = doc.find(attrs_equal={"data-region": "activity-information"})
+    name = info.attrs.get("data-activityname") if info is not None else None
+    if not name:
+        h1 = doc.find("h1")
+        name = h1.text() if h1 is not None else ""
+    dates = _flat_dates(parse_dates_block(info if info is not None else doc))
+    qi = doc.find(cls_contains="quizinfo")
+    info_lines = []
+    if qi is not None:
+        info_lines = [x for x in (collapse(l) for l in qi.readable_text().split("\n")) if x]
+    main = doc.find(id="region-main") or doc
+    intro = doc.find(id="intro")
+    if intro is None:
+        intro = doc.find(cls_contains="quizintro")
+    attachments = []
+    if intro is not None:
+        for a in intro.find_all("a", pred=lambda n: "pluginfile.php" in (n.attrs.get("href") or "")):
+            attachments.append({"filename": a.text() or "attachment", "url": a.attrs.get("href")})
+    links = []
+    seen = set()
+    for a in main.find_all("a"):
+        h = a.attrs.get("href") or ""
+        if any(k in h for k in ("/mod/quiz/attempt.php", "/mod/quiz/review.php",
+                                "/mod/quiz/summary.php", "/mod/quiz/startattempt.php")):
+            if h not in seen:
+                seen.add(h)
+                links.append({"text": a.text()[:80], "url": h})
+    attempts_allowed = None
+    for line in info_lines:
+        m = re.match(r"(?i)attempts allowed\s*:\s*(.+)$", line)
+        if m:
+            attempts_allowed = m.group(1).strip()
+    # Free-text status lines around attempts / grades from the main region
+    status_lines = []
+    for line in (collapse(l) for l in main.readable_text().split("\n")):
+        low = line.lower()
+        if not line or len(line) > 220:
+            continue
+        if any(k in low for k in ("attempt", "grade", "marks", "time limit", "timeleft", "submitted", "not yet")):
+            if line not in status_lines:
+                status_lines.append(line)
+    return {"ok": True, "cmid": str(cmid), "name": name,
+            "url": f"{base}/mod/quiz/view.php?id={cmid}",
+            "opened": dates.get("opened"), "closed": dates.get("closed") or dates.get("closes"),
+            "dates": dates, "attempts_allowed": attempts_allowed, "info": info_lines,
+            "status_lines": status_lines[:12], "attachments": attachments,
+            "attempt_or_review_links": links,
+            "description_text": intro.readable_text()[:2000] if intro is not None else ""}
+
+
+# --------------------------------------------------------------------------
+# Assignment submission form (editsubmission) parsing helpers
+# --------------------------------------------------------------------------
+
+def _collect_form_fields(form: Node) -> list:
+    """Return [(name, value), ...] for all submittable fields of a form."""
+    fields = []
+    for i in form.find_all("input"):
+        t = (i.attrs.get("type") or "text").lower()
+        n = i.attrs.get("name")
+        if not n or t in ("submit", "button", "reset", "image", "file"):
+            continue
+        if t in ("checkbox", "radio") and "checked" not in i.attrs:
+            continue
+        fields.append((n, i.attrs.get("value") or ""))
+    for s in form.find_all("select"):
+        n = s.attrs.get("name")
+        if not n:
+            continue
+        opts = s.find_all("option")
+        sel = [o for o in opts if "selected" in o.attrs] or opts[:1]
+        for o in sel:
+            val = o.attrs.get("value") if "value" in o.attrs else o.text()
+            fields.append((n, val))
+    for ta in form.find_all("textarea"):
+        n = ta.attrs.get("name")
+        if n:
+            fields.append((n, ta.text(skip_classes=None)))
+    return fields
+
+
+def _form_submit_button(form: Node) -> tuple | None:
+    for i in form.find_all("input", pred=lambda n: (n.attrs.get("type") or "").lower() == "submit"):
+        n = i.attrs.get("name")
+        if n:
+            return n, i.attrs.get("value") or "Submit"
+    for b in form.find_all("button"):
+        t = (b.attrs.get("type") or "submit").lower()
+        if t != "submit":
+            continue
+        n = b.attrs.get("name") or "submitbutton"
+        return n, b.attrs.get("value") or b.text() or "Submit"
+    return None
+
+
+def parse_filemanager_options(html_text: str) -> dict:
+    """Constraints of the filemanager widget embedded in the editsubmission page."""
+    out = {"maxfiles": None, "maxbytes": None, "accepted_types": [], "context_id": None,
+           "upload_repo_id": None, "client_id": None, "itemid": None}
+    m = re.search(r'"itemid":(\d+)', html_text)
+    if m:
+        out["itemid"] = int(m.group(1))
+    m = re.search(r'"maxfiles":"?(\d+)"?', html_text)
+    if m:
+        out["maxfiles"] = int(m.group(1))
+    m = re.search(r'"maxbytes":"?(\d+)"?', html_text)
+    if m:
+        out["maxbytes"] = int(m.group(1))
+    m = re.search(r'"accepted_types":(\[[^\]]*\])', html_text)
+    if m:
+        try:
+            out["accepted_types"] = json.loads(m.group(1))
+        except Exception:
+            out["accepted_types"] = []
+    m = re.search(r'"context":\{"id":(\d+)', html_text)
+    if m:
+        out["context_id"] = int(m.group(1))
+    m = re.search(r'"(\d+)"\s*:\s*\{[^{}]*?"type"\s*:\s*"upload"', html_text)
+    if m:
+        out["upload_repo_id"] = int(m.group(1))
+    m = re.search(r'"client_id":"([^"]+)"', html_text)
+    if m:
+        out["client_id"] = m.group(1)
+    return out
+
+
+def parse_draft_files(html_text: str, itemid) -> list:
+    """Existing files in the filemanager draft area (from page init JSON)."""
+    out = []
+    try:
+        m = re.search(r'"itemid":%s,\s*"list":(\[.*?\]),\s*"filecount"' % re.escape(str(itemid)),
+                      html_text, re.S)
+        if m:
+            for f in json.loads(m.group(1)):
+                out.append({"filename": f.get("filename"), "filepath": f.get("filepath", "/"),
+                            "size": f.get("filesize") or f.get("size")})
+    except Exception:
+        pass
+    return out
+
+
+def parse_assign_edit_form(html_text: str, cmid: str, base: str = DEFAULT_BASE) -> dict | None:
+    """Parse the editsubmission page -> the assignment submission form + filemanager info."""
+    doc = parse_html(html_text)
+    target = None
+    for f in doc.find_all("form"):
+        names = [(i.attrs.get("name") or "") for i in f.find_all("input")]
+        if "files_filemanager" in names or "_qf__mod_assign_submission_form" in names:
+            target = f
+            break
+    if target is None:
+        return None
+    fields = _collect_form_fields(target)
+    fm_itemid = None
+    for k, v in fields:
+        if k == "files_filemanager":
+            fm_itemid = v
+    button = _form_submit_button(target)
+    info = doc.find(attrs_equal={"data-region": "activity-information"})
+    name = info.attrs.get("data-activityname") if info is not None else None
+    fm = parse_filemanager_options(html_text)
+    if fm_itemid:
+        fm["itemid"] = int(fm_itemid) if str(fm_itemid).isdigit() else fm.get("itemid")
+    existing = parse_draft_files(html_text, fm_itemid) if fm_itemid else []
+    return {
+        "action_url": target.attrs.get("action") or f"{base}/mod/assign/view.php",
+        "fields": fields,
+        "itemid": str(fm_itemid) if fm_itemid else None,
+        "button": {"name": button[0], "value": button[1]} if button else None,
+        "filemanager": fm,
+        "existing_draft_files": existing,
+        "name": name,
+    }
+
+
+def find_assign_confirm_form(html_text: str) -> dict | None:
+    """Find the 'Submit assignment' (confirm draft) form on the assignment view page."""
+    doc = parse_html(html_text)
+    for f in doc.find_all("form"):
+        fields = _collect_form_fields(f)
+        action_vals = [v for k, v in fields if k == "action"]
+        btn = _form_submit_button(f)
+        btn_text = ((btn[1] if btn else "") or "").lower()
+        if any(v.lower() == "submit" for v in action_vals) or "submit assignment" in btn_text:
+            return {"action_url": f.attrs.get("action") or "", "fields": fields,
+                    "button": {"name": btn[0], "value": btn[1]} if btn else None}
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -1215,10 +1447,11 @@ class Lms:
             out["links"] = links
         return out
 
-    def cmd_download(self, args) -> dict:
-        r = self.request(args.target)
+    def download_to(self, target: str, out: str | None = None, dir: str | None = None,
+                    force: bool = False, filename_hint: str | None = None) -> dict:
+        r = self.request(target)
         ct = (r.headers.get("content-type") or "").lower()
-        if "text/html" in ct and not args.force:
+        if "text/html" in ct and not force:
             raise LmsError("not_a_file",
                            "That URL returned an HTML page, not a file. Use `read` for pages.",
                            {"url": r.final_url})
@@ -1231,14 +1464,16 @@ class Lms:
             m = re.search(r'filename\s*=\s*"([^"]+)"', cd, re.I) or re.search(r"filename\s*=\s*([^;]+)", cd, re.I)
             if m:
                 filename = m.group(1).strip().strip('"')
+        if not filename and filename_hint:
+            filename = filename_hint
         if not filename:
             p = urllib.parse.urlparse(r.final_url)
             filename = urllib.parse.unquote(os.path.basename(p.path)) or "download.bin"
         filename = re.sub(r'[\\/:*?"<>|\r\n]+', "_", filename).strip() or "download.bin"
-        if args.out:
-            path = args.out
+        if out:
+            path = out
         else:
-            base_dir = args.dir or os.getcwd()
+            base_dir = dir or os.getcwd()
             path = os.path.join(base_dir, filename)
         d = os.path.dirname(os.path.abspath(path))
         if d:
@@ -1249,6 +1484,255 @@ class Lms:
             fh.write(r.body)
         return {"ok": True, "path": os.path.abspath(path), "filename": filename,
                 "bytes": len(r.body), "content_type": ct, "url": r.final_url}
+
+    def cmd_download(self, args) -> dict:
+        return self.download_to(args.target, out=args.out, dir=args.dir, force=args.force)
+
+    def cmd_materials(self, args) -> dict:
+        """List (and optionally bulk-download) every resource / folder file in a course."""
+        cid = int(args.course_id)
+        parsed = parse_course_page(self.get_text(f"/course/view.php?id={cid}"), self.base)
+        sec_of = {}
+        for sec in parsed["sections"]:
+            for a in sec["activities"]:
+                sec_of[a["cmid"]] = sec["title"]
+        materials = []
+        for a in parsed["activities"]:
+            if a["mod"] not in ("resource", "folder", "url"):
+                continue
+            item = {"cmid": a["cmid"], "mod": a["mod"], "section": sec_of.get(a["cmid"]),
+                    "name": a["name"], "url": a["url"]}
+            if a["mod"] == "folder":
+                try:
+                    fhtml = self.get_text(f"/mod/folder/view.php?id={a['cmid']}")
+                    fp = parse_folder_page(fhtml, self.base)
+                    item["files"] = fp["files"]
+                    if fp.get("download_all_url"):
+                        item["download_all_url"] = fp["download_all_url"]
+                except Exception as e:
+                    item["error"] = str(e)
+            materials.append(item)
+        out = {"ok": True, "course_id": cid, "course": parsed["name"],
+               "resource_count": sum(1 for m in materials if m["mod"] == "resource"),
+               "folder_count": sum(1 for m in materials if m["mod"] == "folder"),
+               "url_count": sum(1 for m in materials if m["mod"] == "url"),
+               "materials": materials}
+        if args.download:
+            saved, errors = [], []
+            jobs = []
+            for m in materials:
+                if m["mod"] == "resource":
+                    jobs.append((m["name"], m["url"]))
+                elif m["mod"] == "folder":
+                    for f in m.get("files") or []:
+                        jobs.append((f["filename"], f["url"]))
+            for name, url in jobs:
+                try:
+                    res = self.download_to(url, dir=args.download, filename_hint=name)
+                    saved.append({"name": name, "path": res["path"], "bytes": res["bytes"],
+                                  "content_type": res["content_type"]})
+                except LmsError as e:
+                    errors.append({"name": name, "url": url, "error": e.code, "message": e.message})
+            out["download"] = {"dir": os.path.abspath(args.download), "saved_count": len(saved),
+                               "error_count": len(errors), "files": saved, "errors": errors}
+        return out
+
+    def cmd_quiz(self, args) -> dict:
+        cmid = _extract_cmid(args.cmid, "quiz")
+        html_text = self.get_text(f"/mod/quiz/view.php?id={cmid}")
+        return parse_quiz_page(html_text, cmid, self.base)
+
+    def cmd_messages(self, args) -> dict:
+        self.ensure_session()
+        if not self.userid:
+            self.renew()
+        data = self.ajax("core_message_get_conversations", {"userid": int(self.userid)}) or {}
+        type_names = {1: "individual", 2: "group", 3: "self"}
+        per = max(1, min(int(args.limit or 3), 20))
+        items = []
+        for cv in data.get("conversations") or []:
+            members = []
+            for m in cv.get("members") or []:
+                members.append({"id": m.get("id"), "name": m.get("fullname"),
+                                "is_self": str(m.get("id")) == str(self.userid)})
+            other = [m["name"] for m in members if not m["is_self"] and m["name"]]
+            name = cv.get("name") or (", ".join(other) if other else "Conversation")
+            msgs = []
+            for m in (cv.get("messages") or [])[-per:]:
+                msgs.append({"id": m.get("id"), "from": m.get("useridfrom"),
+                             "from_self": str(m.get("useridfrom")) == str(self.userid),
+                             "text": _strip_html(m.get("text")), "time": from_unix(m.get("timecreated"))})
+            unread = (cv.get("isread") is False) or bool(cv.get("unreadcount"))
+            if args.unread and not unread:
+                continue
+            items.append({
+                "id": cv.get("id"), "name": name,
+                "type": type_names.get(cv.get("type"), str(cv.get("type"))),
+                "member_count": cv.get("membercount"), "members": members,
+                "unread": bool(unread), "unread_count": cv.get("unreadcount"),
+                "is_favourite": bool(cv.get("isfavourite")), "messages": msgs,
+            })
+        counts = {}
+        try:
+            counts = self.ajax("core_message_get_conversation_counts",
+                               {"userid": int(self.userid)}) or {}
+        except LmsError:
+            pass
+        return {"ok": True, "count": len(items), "conversation_counts": counts, "conversations": items,
+                "note": "Message bodies are the last messages returned by Moodle for each conversation."}
+
+    # ---- assignment submission (write action; only with --confirm) ----
+    def _upload_draft_file(self, path: str, itemid: int, fm: dict) -> dict:
+        url = f"{self.base}/repository/repository_ajax.php?action=upload"
+        fname = os.path.basename(path)
+        try:
+            with open(path, "rb") as fh:
+                content = fh.read()
+        except OSError as e:
+            raise LmsError("file_not_found", f"Cannot read file: {path} ({e})")
+        fields = {
+            "repo_id": str(fm.get("upload_repo_id") or 5),
+            "p": "", "page": "", "env": "filemanager", "sesskey": self.sesskey or "",
+            "client_id": fm.get("client_id") or ("lmscli" + str(int(time.time()))),
+            "itemid": str(itemid), "maxbytes": str(fm.get("maxbytes") or -1),
+            "areamaxbytes": "-1", "savepath": "/",
+            "title": fname, "author": self.name or "", "license": "unknown",
+        }
+        if fm.get("context_id"):
+            fields["ctx_id"] = str(fm["context_id"])
+        boundary = "----lmsiiitk" + os.urandom(12).hex()
+        lines = []
+        for k, v in fields.items():
+            lines.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode("utf-8"))
+        ctype = "application/octet-stream"
+        if fname.lower().endswith(".pdf"):
+            ctype = "application/pdf"
+        elif fname.lower().endswith((".txt", ".md", ".csv")):
+            ctype = "text/plain"
+        lines.append(
+            (f"--{boundary}\r\nContent-Disposition: form-data; name=\"repo_upload_file\"; filename=\"{fname}\"\r\n"
+             f"Content-Type: {ctype}\r\n\r\n").encode("utf-8") + content + b"\r\n")
+        lines.append(f"--{boundary}--\r\n".encode("utf-8"))
+        body = b"".join(lines)
+        r = self._raw_request("POST", url, data=body,
+                              headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        txt = r.body.decode("utf-8", "replace")
+        try:
+            j = json.loads(txt)
+        except Exception:
+            raise LmsError("upload_failed", "Unexpected response from the file upload endpoint.",
+                           {"status": r.status, "body": txt[:300]})
+        if isinstance(j, dict) and j.get("error"):
+            raise LmsError("upload_failed", str(j.get("error"))[:300])
+        if isinstance(j, dict) and j.get("event") == "fileexists":
+            raise LmsError("upload_failed", "A file with that name already exists in the draft area.")
+        return j if isinstance(j, dict) else {}
+
+    def cmd_submit(self, args) -> dict:
+        cmid = _extract_cmid(args.cmid, "assign")
+        files = list(args.file or [])
+        if not files:
+            raise LmsError("invalid_argument", "Provide at least one file with --file <path> (repeatable).")
+        for f in files:
+            if not os.path.isfile(f):
+                raise LmsError("file_not_found", f"File does not exist: {f}")
+        edit_url = f"/mod/assign/view.php?id={cmid}&action=editsubmission"
+        html_text = self.get_text(edit_url)
+        form = parse_assign_edit_form(html_text, cmid, self.base)
+        if form is None:
+            raise LmsError("submission_locked",
+                           "This assignment does not offer a file submission form right now "
+                           "(closed, already submitted in a non-editable way, or no file submission).",
+                           {"url": f"{self.base}/mod/assign/view.php?id={cmid}"})
+        fm = form.get("filemanager") or {}
+        existing = form.get("existing_draft_files") or []
+        warnings = []
+        maxfiles = fm.get("maxfiles")
+        maxbytes = fm.get("maxbytes")
+        accepted = [str(x).lower() for x in (fm.get("accepted_types") or [])]
+        file_infos = []
+        for f in files:
+            size = os.path.getsize(f)
+            fname = os.path.basename(f)
+            file_infos.append({"path": os.path.abspath(f), "filename": fname, "bytes": size})
+            if maxbytes and maxbytes > 0 and size > maxbytes:
+                raise LmsError("file_too_large", f"{fname} is {size} bytes; Moodle allows {maxbytes} bytes.")
+            if accepted and "*" not in accepted:
+                if not any(fname.lower().endswith(e.lower()) for e in accepted if str(e).startswith(".")):
+                    warnings.append(f"{fname} does not match accepted types {accepted} (Moodle may reject it)")
+        keep_existing = bool(existing) and not args.replace
+        total_after = len(files) + (len(existing) if keep_existing else 0)
+        if maxfiles and maxfiles > 0 and total_after > maxfiles:
+            raise LmsError("too_many_files",
+                           f"Assignment allows {maxfiles} file(s); you are submitting {len(files)}"
+                           + (f" and the draft area already holds {len(existing)} ({[x['filename'] for x in existing]}) -> use --replace"
+                              if keep_existing else ""),
+                           {"maxfiles": maxfiles, "draft_files": existing})
+        a = self.assignment(cmid)
+        if a.get("state") == "submitted" and not getattr(args, "resubmit", False):
+            raise LmsError("already_submitted",
+                           "This assignment is already submitted for grading. Re-run with --resubmit "
+                           "to replace the submitted file(s).",
+                           {"cmid": str(cmid), "state": "submitted", "url": a.get("url")})
+        out = {"ok": True, "dry_run": not args.confirm, "cmid": str(cmid), "assignment": a.get("name"),
+               "course": a.get("course"), "due": a.get("due"), "current_state": a.get("state"),
+               "existing_draft_files": [x.get("filename") for x in existing],
+               "replace_existing": bool(existing) and bool(args.replace),
+               "files": file_infos, "constraints": {"maxfiles": maxfiles, "maxbytes": maxbytes,
+                                                    "accepted_types": accepted},
+               "warnings": warnings, "url": a.get("url")}
+        if not args.confirm:
+            out["plan"] = ([f"upload {len(files)} file(s) into Moodle draft area (itemid {fm.get('itemid')})"] +
+                           ["save submission form (button '%s')" % (form.get("button") or {}).get("value", "Save")] +
+                           ["if Moodle then shows a draft, confirm with the 'Submit assignment' form"])
+            out["next_step"] = "Nothing was changed. Re-run the same command with --confirm to actually submit."
+            return out
+        # --confirm: actually do it
+        use_itemid = int(fm.get("itemid") or 0)
+        if (existing and args.replace) or (not existing and not fm.get("itemid")):
+            # Fresh draft area: keeps any pre-existing draft files untouched (replace), or covers
+            # a form that did not expose a draft itemid.
+            use_itemid = 100000000 + int(time.time() * 1000) % 800000000
+        for fi in file_infos:
+            self._upload_draft_file(fi["path"], use_itemid, fm)
+        post_fields = [(k, v) for k, v in form["fields"] if k not in ("files_filemanager",)]
+        post_fields = [(k, v) for k, v in post_fields if k != "cancel"]
+        post_fields.append(("files_filemanager", str(use_itemid)))
+        btn = form.get("button") or {"name": "submitbutton", "value": "Save changes"}
+        post_fields.append((btn["name"], btn["value"]))
+        data = urllib.parse.urlencode(post_fields).encode("utf-8")
+        r = self.request(form["action_url"], method="POST", data=data,
+                         headers={"Content-Type": "application/x-www-form-urlencoded"})
+        page = r.body.decode("utf-8", "replace")
+        state_parsed = parse_assign_page(page, str(cmid), self.base)
+        state = state_parsed.get("state")
+        submitted = state == "submitted"
+        if not submitted and state == "draft":
+            confirm = find_assign_confirm_form(page)
+            if confirm is not None:
+                cf = [(k, v) for k, v in confirm["fields"] if k != "cancel"]
+                cbtn = confirm.get("button") or {"name": "submitbutton", "value": "Submit assignment"}
+                cf.append((cbtn["name"], cbtn["value"]))
+                r2 = self.request(confirm["action_url"] or form["action_url"], method="POST",
+                                  data=urllib.parse.urlencode(cf).encode("utf-8"),
+                                  headers={"Content-Type": "application/x-www-form-urlencoded"})
+                state_parsed = parse_assign_page(r2.body.decode("utf-8", "replace"), str(cmid), self.base)
+                state = state_parsed.get("state")
+                submitted = state == "submitted"
+        out.update({
+            "dry_run": False,
+            "state": state, "submitted": submitted,
+            "submission_status": (state_parsed.get("status") or {}).get("Submission status"),
+            "time_remaining": state_parsed.get("time_remaining"),
+            "grading_status": state_parsed.get("grading_status"),
+        })
+        if not submitted:
+            out["ok"] = False
+            out["error"] = "submit_failed"
+            out["message"] = ("Moodle saved the form but the assignment is not in 'submitted' state (state: %s). "
+                              "Open the LMS link to finish." % state)
+            out["url"] = f"{self.base}/mod/assign/view.php?id={cmid}"
+        return out
 
 
 def _extract_cmid(value, mod: str | None = None) -> str:
@@ -1268,7 +1752,7 @@ def _extract_cmid(value, mod: str | None = None) -> str:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="lms-iiitk",
-        description="Read-only CLI for the IIIT Kottayam UG LMS (Moodle). JSON output.",
+        description="CLI connector for the IIIT Kottayam UG LMS (Moodle). JSON output. Read-only except guarded `submit`.",
     )
     p.add_argument("--version", action="version", version="lms-iiitk " + VERSION)
     p.add_argument("--base-url", help="Moodle base URL (default: env LMS_BASE_URL or %s)" % DEFAULT_BASE)
@@ -1327,6 +1811,26 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--max-chars", type=int, default=8000)
     sp.add_argument("--links", action="store_true", help="Also list links on the page")
 
+    sp = sub.add_parser("materials", help="Every resource/folder file in a course (optional bulk download)")
+    sp.add_argument("course_id", type=int)
+    sp.add_argument("--download", metavar="DIR", help="Download all resource and folder files into DIR")
+
+    sp = sub.add_parser("quiz", help="Quiz info: window, attempts allowed, intro, attempt/review links")
+    sp.add_argument("cmid", help="Course-module id or /mod/quiz/view.php?id=... URL")
+
+    sp = sub.add_parser("messages", help="Moodle message conversations with latest messages")
+    sp.add_argument("--limit", type=int, default=3, help="Messages per conversation (default 3, max 20)")
+    sp.add_argument("--unread", action="store_true", help="Only unread conversations")
+
+    sp = sub.add_parser("submit", help="Upload file(s) to an assignment. DRY-RUN by default; add --confirm to really submit")
+    sp.add_argument("cmid", help="Course-module id or /mod/assign/view.php?id=... URL")
+    sp.add_argument("--file", action="append", required=True, help="File to submit (repeatable)")
+    sp.add_argument("--replace", action="store_true",
+                    help="Replace any existing draft files in the editor with --file")
+    sp.add_argument("--resubmit", action="store_true",
+                    help="Allow replacing files of an already-submitted assignment")
+    sp.add_argument("--confirm", action="store_true", help="Actually upload and save/submit on the LMS")
+
     return p
 
 
@@ -1351,6 +1855,10 @@ def run_command(args) -> dict:
         "notifications": client.cmd_notifications,
         "ical-url": client.cmd_ical_url,
         "read": client.cmd_read,
+        "materials": client.cmd_materials,
+        "quiz": client.cmd_quiz,
+        "messages": client.cmd_messages,
+        "submit": client.cmd_submit,
     }
     fn = table.get(cmd)
     if fn is None:
@@ -1381,7 +1889,7 @@ def main(argv=None) -> int:
     try:
         result = run_command(args)
         emit(result, args.compact)
-        return 0
+        return 0 if not (isinstance(result, dict) and result.get("ok") is False) else 1
     except LmsError as e:
         print(json.dumps(e.to_dict(), ensure_ascii=False))
         return 1

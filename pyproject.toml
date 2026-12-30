@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lms-iiitk"
-version = "1.0.0"
-description = "Read-only CLI connector for the IIIT Kottayam UG LMS (Moodle) - JSON output, stdlib only"
+version = "1.1.0"
+description = "CLI + MCP connector for the IIIT Kottayam UG LMS (Moodle) - JSON output, stdlib only, guarded submission upload"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
@@ -23,6 +23,7 @@ Homepage = "https://github.com/Asterisk-Hunter/lms-iiitk"
 
 [project.scripts]
 lms-iiitk = "lms:main"
+lms-iiitk-mcp = "mcp_server:main"
 
 [tool.setuptools]
-py-modules = ["lms"]
+py-modules = ["lms", "mcp_server"]
