@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lms-iiitk"
+version = "1.0.0"
+description = "Read-only CLI connector for the IIIT Kottayam UG LMS (Moodle) - JSON output, stdlib only"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Asterisk-Hunter" }]
+keywords = ["moodle", "lms", "iiitkottayam", "cli", "mcp", "muse", "connector"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Environment :: Console",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Asterisk-Hunter/lms-iiitk"
+
+[project.scripts]
+lms-iiitk = "lms:main"
+
+[tool.setuptools]
+py-modules = ["lms"]
